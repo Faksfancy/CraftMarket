@@ -1,30 +1,191 @@
+;; CraftMarket - Artisan Goods Trading Network
+(define-constant marketplace-admin tx-sender)
+(define-constant not-permitted (err u100))
+(define-constant goods-unavailable (err u101))
+(define-constant trade-failed (err u102))
+(define-constant pricing-error (err u103))
+(define-constant quantity-error (err u104))
+(define-constant commission-error (err u105))
+(define-constant exchange-failed (err u106))
+(define-constant duplicate-user (err u107))
+(define-constant inventory-full (err u108))
+(define-constant capacity-error (err u109))
+(define-constant workshop-busy (err u110))
+(define-constant badge-missing (err u111))
+(define-constant badge-exists (err u112))
+(define-constant payout-failed (err u113))
 
-;; title: trading-network
-;; version:
-;; summary:
-;; description:
+(define-data-var goods-valuation uint u100)
+(define-data-var artisan-capacity uint u10000)
+(define-data-var marketplace-commission uint u5)
+(define-data-var exchange-ratio uint u90)
+(define-data-var inventory-limit uint u1000000)
+(define-data-var goods-in-circulation uint u0)
+(define-data-var workshop-bonus uint u10)
+(define-data-var badge-reward uint u50)
 
-;; traits
-;;
+(define-map artisan-inventory principal uint)
+(define-map artisan-earnings principal uint)
+(define-map goods-catalog {artisan: principal} {items: uint, value: uint})
+(define-map workshop-items principal {items: uint, start: uint})
+(define-map badged-artisans principal bool)
+(define-map artisan-prestige principal uint)
+(define-map reserved-inventory principal {items: uint, release: uint})
 
-;; token definitions
-;;
+(define-private (calculate-commission (amount uint))
+  (/ (* amount (var-get marketplace-commission)) u100))
 
-;; constants
-;;
+(define-private (calculate-exchange (items uint))
+  (/ (* items (var-get goods-valuation) (var-get exchange-ratio)) u100))
 
-;; data vars
-;;
+(define-private (update-circulation (delta int))
+  (let ((current (var-get goods-in-circulation))
+        (updated (if (< delta 0) (if (>= current (to-uint (- 0 delta)))
+                 (- current (to-uint (- 0 delta))) u0) (+ current (to-uint delta)))))
+    (asserts! (<= updated (var-get inventory-limit)) inventory-full)
+    (var-set goods-in-circulation updated) (ok true)))
 
-;; data maps
-;;
+(define-public (adjust-valuation (value uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (> value u0) pricing-error) (var-set goods-valuation value) (ok true)))
 
-;; public functions
-;;
+(define-public (adjust-commission (rate uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (<= rate u100) commission-error) (var-set marketplace-commission rate) (ok true)))
 
-;; read only functions
-;;
+(define-public (adjust-exchange-ratio (ratio uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (<= ratio u100) commission-error) (var-set exchange-ratio ratio) (ok true)))
 
-;; private functions
-;;
+(define-public (adjust-inventory-limit (limit uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (>= limit (var-get goods-in-circulation)) capacity-error)
+    (var-set inventory-limit limit) (ok true)))
 
+(define-public (catalog-goods (items uint) (value uint))
+  (let ((inventory (default-to u0 (map-get? artisan-inventory tx-sender)))
+        (cataloged (get items (default-to {items: u0, value: u0} 
+         (map-get? goods-catalog {artisan: tx-sender})))) (total (+ items cataloged)))
+    (asserts! (> items u0) quantity-error) (asserts! (> value u0) pricing-error)
+    (asserts! (>= inventory total) goods-unavailable) (try! (update-circulation (to-int items)))
+    (map-set goods-catalog {artisan: tx-sender} {items: total, value: value}) (ok true)))
+
+(define-public (decatalog-goods (items uint))
+  (let ((cataloged (get items (default-to {items: u0, value: u0} 
+         (map-get? goods-catalog {artisan: tx-sender})))))
+    (asserts! (>= cataloged items) goods-unavailable) (try! (update-circulation (to-int (- items))))
+    (map-set goods-catalog {artisan: tx-sender} {items: (- cataloged items),
+      value: (get value (default-to {items: u0, value: u0} 
+      (map-get? goods-catalog {artisan: tx-sender})))}) (ok true)))
+
+(define-public (trade-goods (crafter principal) (items uint))
+  (let ((catalog (default-to {items: u0, value: u0} (map-get? goods-catalog {artisan: crafter})))
+        (payment (* items (get value catalog))) (commission (calculate-commission payment))
+        (total (+ payment commission)) (crafter-inventory (default-to u0 (map-get? artisan-inventory crafter)))
+        (buyer-earnings (default-to u0 (map-get? artisan-earnings tx-sender)))
+        (crafter-earnings (default-to u0 (map-get? artisan-earnings crafter)))
+        (admin-earnings (default-to u0 (map-get? artisan-earnings marketplace-admin))))
+    (asserts! (not (is-eq tx-sender crafter)) duplicate-user)
+    (asserts! (> items u0) quantity-error)
+    (asserts! (>= (get items catalog) items) goods-unavailable)
+    (asserts! (>= crafter-inventory items) goods-unavailable)
+    (asserts! (>= buyer-earnings total) goods-unavailable)
+    (map-set artisan-inventory crafter (- crafter-inventory items))
+    (map-set goods-catalog {artisan: crafter} {items: (- (get items catalog) items), value: (get value catalog)})
+    (map-set artisan-earnings tx-sender (- buyer-earnings total))
+    (map-set artisan-inventory tx-sender (+ (default-to u0 (map-get? artisan-inventory tx-sender)) items))
+    (map-set artisan-earnings crafter (+ crafter-earnings payment))
+    (map-set artisan-earnings marketplace-admin (+ admin-earnings commission))
+    (map-set artisan-prestige crafter (+ (default-to u0 (map-get? artisan-prestige crafter)) u1)) (ok true)))
+
+(define-public (exchange-goods (items uint))
+  (let ((inventory (default-to u0 (map-get? artisan-inventory tx-sender)))
+        (proceeds (calculate-exchange items))
+        (admin-earnings (default-to u0 (map-get? artisan-earnings marketplace-admin))))
+    (asserts! (> items u0) quantity-error) (asserts! (>= inventory items) goods-unavailable)
+    (asserts! (>= admin-earnings proceeds) exchange-failed)
+    (map-set artisan-inventory tx-sender (- inventory items))
+    (map-set artisan-earnings tx-sender (+ (default-to u0 (map-get? artisan-earnings tx-sender)) proceeds))
+    (map-set artisan-earnings marketplace-admin (- admin-earnings proceeds))
+    (map-set artisan-inventory marketplace-admin (+ (default-to u0 (map-get? artisan-inventory marketplace-admin)) items))
+    (try! (update-circulation (to-int (- items)))) (ok true)))
+
+(define-public (workshop-create (items uint))
+  (let ((inventory (default-to u0 (map-get? artisan-inventory tx-sender)))
+        (working (get items (default-to {items: u0, start: u0} (map-get? workshop-items tx-sender)))))
+    (asserts! (> items u0) quantity-error) (asserts! (>= inventory items) goods-unavailable)
+    (map-set artisan-inventory tx-sender (- inventory items))
+    (map-set workshop-items tx-sender {items: (+ working items), start: block-height}) (ok true)))
+
+(define-public (workshop-complete (items uint))
+  (let ((workshop (default-to {items: u0, start: u0} (map-get? workshop-items tx-sender)))
+        (working (get items workshop)) (elapsed (- block-height (get start workshop)))
+        (bonus (/ (* items (var-get workshop-bonus) elapsed) u10000))
+        (admin-earnings (default-to u0 (map-get? artisan-earnings marketplace-admin))))
+    (asserts! (> items u0) quantity-error) (asserts! (>= working items) goods-unavailable)
+    (asserts! (>= admin-earnings bonus) payout-failed)
+    (map-set workshop-items tx-sender {items: (- working items), start: block-height})
+    (map-set artisan-inventory tx-sender (+ (default-to u0 (map-get? artisan-inventory tx-sender)) items))
+    (map-set artisan-earnings tx-sender (+ (default-to u0 (map-get? artisan-earnings tx-sender)) bonus))
+    (map-set artisan-earnings marketplace-admin (- admin-earnings bonus)) (ok true)))
+
+(define-public (reserve-inventory (items uint) (blocks uint))
+  (let ((inventory (default-to u0 (map-get? artisan-inventory tx-sender)))
+        (reserved (get items (default-to {items: u0, release: u0} (map-get? reserved-inventory tx-sender)))))
+    (asserts! (> items u0) quantity-error) (asserts! (> blocks u0) quantity-error)
+    (asserts! (>= inventory items) goods-unavailable) (map-set artisan-inventory tx-sender (- inventory items))
+    (map-set reserved-inventory tx-sender {items: (+ reserved items), release: (+ block-height blocks)}) (ok true)))
+
+(define-public (claim-reserved)
+  (let ((reservation (default-to {items: u0, release: u0} (map-get? reserved-inventory tx-sender)))
+        (reserved (get items reservation)) (release (get release reservation)))
+    (asserts! (>= block-height release) workshop-busy)
+    (asserts! (> reserved u0) quantity-error)
+    (map-set artisan-inventory tx-sender (+ (default-to u0 (map-get? artisan-inventory tx-sender)) reserved))
+    (map-set reserved-inventory tx-sender {items: u0, release: u0}) (ok true)))
+
+(define-public (award-badge (artisan principal))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (not (default-to false (map-get? badged-artisans artisan))) badge-exists)
+    (map-set badged-artisans artisan true)
+    (map-set artisan-prestige artisan (+ (default-to u0 (map-get? artisan-prestige artisan)) u100))
+    (map-set artisan-earnings artisan (+ (default-to u0 (map-get? artisan-earnings artisan)) (var-get badge-reward))) (ok true)))
+
+(define-public (distribute-goods (recipients (list 10 {artisan: principal, items: uint})))
+  (let ((inventory (default-to u0 (map-get? artisan-inventory tx-sender)))
+        (total (fold + (map extract-items recipients) u0)))
+    (asserts! (>= inventory total) goods-unavailable)
+    (map-set artisan-inventory tx-sender (- inventory total)) (ok (map execute-distribution recipients))))
+
+(define-private (extract-items (dist {artisan: principal, items: uint})) (get items dist))
+
+(define-private (execute-distribution (dist {artisan: principal, items: uint}))
+  (let ((artisan (get artisan dist)) (items (get items dist))
+        (current (default-to u0 (map-get? artisan-inventory artisan))))
+    (map-set artisan-inventory artisan (+ current items)) true))
+
+(define-read-only (get-goods-valuation) (ok (var-get goods-valuation)))
+(define-read-only (get-marketplace-commission) (ok (var-get marketplace-commission)))
+(define-read-only (get-exchange-ratio) (ok (var-get exchange-ratio)))
+(define-read-only (get-artisan-inventory (artisan principal)) (ok (default-to u0 (map-get? artisan-inventory artisan))))
+(define-read-only (get-artisan-earnings (artisan principal)) (ok (default-to u0 (map-get? artisan-earnings artisan))))
+(define-read-only (get-goods-listing (artisan principal)) (ok (default-to {items: u0, value: u0} (map-get? goods-catalog {artisan: artisan}))))
+(define-read-only (get-artisan-capacity) (ok (var-get artisan-capacity)))
+(define-read-only (get-goods-in-circulation) (ok (var-get goods-in-circulation)))
+(define-read-only (get-inventory-limit) (ok (var-get inventory-limit)))
+(define-read-only (get-workshop-items (artisan principal)) (ok (default-to {items: u0, start: u0} (map-get? workshop-items artisan))))
+(define-read-only (get-reserved-inventory (artisan principal)) (ok (default-to {items: u0, release: u0} (map-get? reserved-inventory artisan))))
+(define-read-only (get-artisan-prestige (artisan principal)) (ok (default-to u0 (map-get? artisan-prestige artisan))))
+(define-read-only (has-badge (artisan principal)) (ok (default-to false (map-get? badged-artisans artisan))))
+
+(define-public (set-artisan-capacity (capacity uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (> capacity u0) quantity-error) (var-set artisan-capacity capacity) (ok true)))
+
+(define-public (set-workshop-bonus (bonus uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (<= bonus u100) commission-error) (var-set workshop-bonus bonus) (ok true)))
+
+(define-public (set-badge-reward (reward uint))
+  (begin (asserts! (is-eq tx-sender marketplace-admin) not-permitted)
+    (asserts! (> reward u0) quantity-error) (var-set badge-reward reward) (ok true)))
